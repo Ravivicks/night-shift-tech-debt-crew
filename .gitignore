@@ -1,0 +1,9 @@
+node_modules/
+.env
+target-repo/
+.omega/
+checkpoint.json
+checkpoints.jsonl
+run-log.jsonl
+morning-report.md
+*.tmp
