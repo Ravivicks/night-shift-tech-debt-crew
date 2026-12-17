@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { BRANCH_PREFIX, SetupError } from "./config.mjs";
 
 const run = promisify(execFile);
-const SECRET_NAME = /TOKEN|SECRET|PASSWORD|API_?KEY|PRIVATE_?KEY/i;
+const SECRET_NAME = /TOKEN|SECRET|PASSWORD|WEBHOOK|API_?KEY|PRIVATE_?KEY/i;
 
 /** The environment without secrets, set up so git fails instead of asking a question. */
 export function gitEnvironment(env = process.env) {
@@ -86,6 +86,21 @@ export function createTargetRepo({ path, gitBin, exec = run }) {
       if (!(await isDirty())) return null;
       await git("commit", "--quiet", "-m", message);
       return git("rev-parse", "HEAD");
+    },
+
+    /** Whether git has a name and email to commit with. */
+    async hasIdentity() {
+      try {
+        await git("var", "GIT_COMMITTER_IDENT");
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    /** Asks the server whether a crew branch could be pushed. Nothing is sent. */
+    async checkPush() {
+      await git("push", "--dry-run", "--no-verify", "--quiet", "origin", `HEAD:refs/heads/${BRANCH_PREFIX}check`);
     },
 
     async changedFiles(base, commit) {
