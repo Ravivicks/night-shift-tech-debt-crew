@@ -20,7 +20,8 @@ export function startWatcher({ folder, webhookUrl, log }) {
     log.event("crew", "watcher_failed", `Discord won't be told if this run is stopped: ${error.message}`);
   let child;
   try {
-    child = spawn(process.execPath, [WATCHER, folder], {
+    child = spawn(process.execPath, [WATCHER], {
+      cwd: folder, // How the watcher knows which run is its own.
       detached: true, // Its own session, so Ctrl+C and a closing terminal don't reach it.
       stdio: ["pipe", "ignore", "ignore"],
       env: watcherEnvironment(webhookUrl),

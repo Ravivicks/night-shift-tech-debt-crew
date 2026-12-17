@@ -4,7 +4,9 @@
  * The crew holds the other end of this program's stdin and never writes to it. However the crew ends, the
  * operating system closes that pipe, so there is nothing to poll and no pid to check.
  *
- *   node watcher.mjs <run folder>
+ * It takes no arguments. The folder it is started in is the run folder:
+ *
+ *   cd <run folder> && node <path to>/watcher.mjs
  *
  * The webhook URL comes from the environment, because `ps` shows arguments to everyone on the machine.
  */
@@ -56,7 +58,7 @@ async function watch(folder, webhookUrl) {
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => {});
 
 try {
-  await watch(process.argv[2], process.env.DISCORD_WEBHOOK_URL);
+  await watch(process.cwd(), process.env.DISCORD_WEBHOOK_URL);
 } catch {
   // Nobody is left to tell. `npm run morning-report` still works.
 }

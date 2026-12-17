@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -181,7 +181,8 @@ test("the watcher ignores the signals that stop the crew", async (t) => {
 
 test("a completed run whose report wasn't sent is sent as completed, and nothing is printed", () => {
   const { folder } = makeRunFolder("run_started", "run_completed");
-  const { status, stdout, stderr } = spawnSync(process.execPath, [WATCHER, folder], {
+  const { status, stdout, stderr } = spawnSync(process.execPath, [WATCHER], {
+    cwd: folder,
     input: "",
     encoding: "utf8",
     timeout: DEADLINE_MS,
@@ -212,7 +213,7 @@ test("the watcher gets no tokens, and the webhook URL only through its environme
   const output = tempFolder();
   const program = join(output, "show-input");
   // Writes down what it was given. "$0" is its own path.
-  writeFileSync(program, '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\nenv > "$0.env"\n', { mode: 0o755 });
+  writeFileSync(program, '#!/bin/sh\nprintf "%s\\n" "$@" > "$0.args"\npwd -P > "$0.cwd"\nenv > "$0.env"\n', { mode: 0o755 });
   const env = { GITHUB_TOKEN: "github-secret", SONARQUBE_TOKEN: "sonar-secret", OTHER_SETTING: "other-secret" };
 
   const child = startWatcherWith(t, program, { folder, log: quietLog(), env });
@@ -223,7 +224,9 @@ test("the watcher gets no tokens, and the webhook URL only through its environme
   assert.equal(child.exitCode, 0);
 
   const args = readFileSync(`${program}.args`, "utf8").trim().split("\n");
-  assert.deepEqual(args, [WATCHER, folder]);
+  assert.deepEqual(args, [WATCHER]);
+  // The temporary folder can be behind a symbolic link, as on macOS.
+  assert.equal(readFileSync(`${program}.cwd`, "utf8").trim(), realpathSync(folder));
   const seen = readFileSync(`${program}.env`, "utf8");
   assert.ok(seen.split("\n").includes(`DISCORD_WEBHOOK_URL=${WEBHOOK}`));
   for (const [name, secret] of Object.entries(env)) {
