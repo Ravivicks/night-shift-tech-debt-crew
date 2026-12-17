@@ -20,7 +20,9 @@ import { execFileSync } from "node:child_process";
 import { createCheckpointSaver } from "./checkpoint.mjs";
 import { createLogger } from "./logger.mjs";
 
-const MAX_ITERATIONS = 20;
+const MAX_ITERATIONS = 50;
+const RUN_HOURS = 6;
+const POLL_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes between polls
 const CLAUDE_TIMEOUT = 180_000; // 3 min per step
 
 function claudeCall(prompt, cwd) {
@@ -238,6 +240,57 @@ export async function runOvernight({ model, dir, resume = false }) {
     }
   }
 
-  logger.log("run_completed", { timestamp: new Date().toISOString() });
+  // Keep running for 6 hours — poll for new issues after fixing all current ones
+  const startTime = Date.now();
+  const endTime = startTime + RUN_HOURS * 60 * 60 * 1000;
+
+  while (Date.now() < endTime) {
+    const remaining = Math.round((endTime - Date.now()) / 60000);
+    console.log(`\n⏳ All current issues handled. Polling for new issues in 10 min... (${remaining} min left in 6h run)`);
+    logger.log("polling_wait", { remaining_minutes: remaining });
+
+    await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));
+
+    // Check for new issues
+    const scout = await runScout(skippedIssues);
+    if (scout.done) {
+      logger.log("poll_no_issues", { timestamp: new Date().toISOString() });
+      console.log("  Still no new issues.");
+      continue;
+    }
+
+    // New issue found — run a fix cycle
+    console.log(`\n── New issue found! ──`);
+    logger.log("scout_found", { iteration: "poll", issue_key: scout.issue.key, rule: scout.issue.rule });
+    console.log(`  Found: [${scout.issue.severity}] ${scout.issue.rule} in ${scout.file}:${scout.issue.line}`);
+
+    try {
+      const fix = await runFixer(scout.output, scout.file, repoPath);
+      logger.log("fixer_result", { iteration: "poll", status: fix.status });
+      if (fix.status !== "completed") { skippedIssues.add(scout.issue.key); continue; }
+
+      const check = await runChecker(repoPath);
+      logger.log("checker_result", { iteration: "poll", tests: check.tests });
+      if (check.tests !== "passed") {
+        execFileSync("git", ["checkout", "."], { cwd: repoPath, stdio: "pipe" });
+        skippedIssues.add(scout.issue.key);
+        continue;
+      }
+
+      const pub = await runPublisher(scout.issue.key, scout.issue.rule, scout.issue.message, repoPath);
+      logger.log("publisher_result", { iteration: "poll", ...pub });
+      skippedIssues.add(scout.issue.key);
+      cpSaver.save({ lastIssue: scout.issue.key, timestamp: new Date().toISOString() });
+    } catch (err) {
+      logger.log("poll_error", { error: err.message });
+      try {
+        execFileSync("git", ["checkout", "."], { cwd: repoPath, stdio: "pipe" });
+        execFileSync("git", ["checkout", "master"], { cwd: repoPath, stdio: "pipe" });
+      } catch {}
+    }
+  }
+
+  logger.log("run_completed", { timestamp: new Date().toISOString(), duration_hours: RUN_HOURS });
+  console.log(`\n✅ 6-hour run complete at ${new Date().toISOString()}`);
   return logger.readAll();
 }
