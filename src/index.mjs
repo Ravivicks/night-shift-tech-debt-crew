@@ -12,6 +12,7 @@
 import dotenv from "dotenv";
 import { LIMITS, SetupError, parseCommandLine } from "./config.mjs";
 import { createCrew } from "./crew.mjs";
+import { deliverReport } from "./deliver-report.mjs";
 import { RUNS_FOLDER } from "./latest-run.mjs";
 import { preflight } from "./preflight.mjs";
 import { createLog } from "./run-log.mjs";
@@ -71,7 +72,7 @@ async function startCrew({ options, setup, unfinished, runId, unlock }) {
   const tirionInfo = await preflight({ ...setup, ...options });
 
   const run = openRun(runId, unfinished, options);
-  const log = createLog(run.folder, { secrets: [config.githubToken, config.sonarToken] });
+  const log = createLog(run.folder, { secrets: [config.githubToken, config.sonarToken, config.discordWebhookUrl] });
   stopOnSignal(log, unlock);
   logStart(log, options, tirionInfo, `${config.owner}/${config.repo}`);
 
@@ -83,13 +84,19 @@ async function startCrew({ options, setup, unfinished, runId, unlock }) {
     limits: LIMITS,
     vortex: tirionInfo.vortex,
   });
-  const crew = createCrew({ ...createClients(config, log), npmBin, run, log, repo, tirion, runWorker, limits: LIMITS });
+  const { discord, ...clients } = createClients(config, log);
+  const crew = createCrew({ ...clients, npmBin, run, log, repo, tirion, runWorker, limits: LIMITS });
+  const handOver = async () => {
+    if (!options.dryRun) await deliverReport({ run, log, discord });
+  };
   try {
     await crew.work();
   } catch (error) {
     log.event("crew", "run_crashed", `Stopped by an error: ${error.message}`);
+    await handOver();
     throw error;
   }
+  await handOver();
 }
 
 async function main() {
