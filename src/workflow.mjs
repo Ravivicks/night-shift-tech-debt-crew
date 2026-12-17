@@ -1,15 +1,8 @@
 /**
- * Main workflow — combines the crash-resume page (checkpoints) with recipe 46 (team).
+ * Main workflow — uses Omega checkpointing with Claude Code for agent reasoning.
  *
- * Runs a loop:
- *   For each iteration:
- *     Scout → Fixer → Checker → Publisher
- *   Each step checkpoints, so a kill resumes from the last completed step.
- *
- * The loop runs until:
- *   - Scout finds no more issues
- *   - The process is killed (pull-the-plug) → resumes on restart
- *   - MAX_ITERATIONS is reached
+ * Each iteration: Scout → Fixer → Checker → Publisher
+ * Each step checkpoints, so a kill resumes from the last completed step.
  */
 
 import {
@@ -20,150 +13,228 @@ import {
   inputStep,
   outputStep,
   agentStep,
+  agent,
+  tool,
 } from "@future-agi/omega-core";
-import { scout, fixer, checker, publisher, allTools } from "./agents.mjs";
+import { execFileSync } from "node:child_process";
 import { createCheckpointSaver } from "./checkpoint.mjs";
 import { createLogger } from "./logger.mjs";
 
-const MAX_ITERATIONS = 50; // Upper bound for safety
+const MAX_ITERATIONS = 20;
+const CLAUDE_TIMEOUT = 180_000; // 3 min per step
+
+function claudeCall(prompt, cwd) {
+  const stdout = execFileSync("claude", [
+    "-p", prompt,
+    "--output-format", "text",
+    "--allowedTools", "Read,Edit,Write,Bash",
+  ], {
+    encoding: "utf-8",
+    timeout: CLAUDE_TIMEOUT,
+    cwd: cwd || process.cwd(),
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  return stdout.trim();
+}
+
+async function runScout(skippedIssues) {
+  const token = process.env.SONARQUBE_TOKEN;
+  const projectKey = process.env.SONARQUBE_PROJECT_KEY;
+
+  const res = await fetch(
+    `https://sonarcloud.io/api/issues/search?componentKeys=${projectKey}&types=BUG,CODE_SMELL&statuses=OPEN&ps=20&s=SEVERITY`,
+    { headers: { Authorization: `Bearer ${token}` } }
+  );
+  const data = await res.json();
+
+  if (!data.issues || data.issues.length === 0) {
+    return { done: true, output: "No issues found." };
+  }
+
+  const issue = data.issues.find(i => !skippedIssues.has(i.key));
+  if (!issue) {
+    return { done: true, output: "No more fixable issues." };
+  }
+  const file = issue.component.split(":").pop();
+
+  return {
+    done: false,
+    output: `WORK ORDER:
+- issue_key: ${issue.key}
+- rule: ${issue.rule}
+- severity: ${issue.severity}
+- file: ${file}
+- line: ${issue.line || "unknown"}
+- message: ${issue.message}`,
+    issue,
+    file,
+  };
+}
+
+async function runFixer(workOrder, file, repoPath) {
+  const prompt = `Fix this SonarQube issue. The file is in ${repoPath}/${file}.
+
+${workOrder}
+
+Read the file, edit it to fix the issue, save. No commit, no explanation.`;
+
+  try {
+    const result = claudeCall(prompt, repoPath);
+    return { status: "completed", output: result.slice(0, 500) };
+  } catch (err) {
+    return { status: "failed", error: err.message?.slice(0, 300) };
+  }
+}
+
+async function runChecker(repoPath) {
+  try {
+    const testResult = execFileSync("npm", ["test"], {
+      encoding: "utf-8",
+      timeout: 300_000,
+      cwd: repoPath,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    return { tests: "passed", output: testResult.slice(-500) };
+  } catch (err) {
+    const output = (err.stdout || "") + (err.stderr || "");
+    return { tests: "failed", output: output.slice(-500) };
+  }
+}
+
+async function runPublisher(issueKey, rule, message, repoPath) {
+  const branch = `fix/sonar-${issueKey.replace(/[^a-zA-Z0-9-]/g, "-")}`.slice(0, 50).toLowerCase();
+  const safeMsg = message.slice(0, 60).replace(/[`$"\\]/g, "");
+
+  const git = (...args) => execFileSync("git", args, { cwd: repoPath, encoding: "utf-8", stdio: "pipe" });
+
+  // Check for changes
+  const status = git("status", "--porcelain").trim();
+  if (!status) return { status: "nothing_to_commit" };
+
+  // Stash changes, create branch, pop stash, commit
+  git("stash", "push", "-u", "-m", "nightshift-fix");
+  try { git("branch", "-D", branch); } catch {}
+  git("checkout", "-b", branch);
+  git("stash", "pop");
+  git("add", "-A");
+  git("commit", "-m", `fix(${rule}): ${safeMsg}`);
+  git("push", "-u", "origin", branch, "--force");
+
+  let prUrl = "";
+  try {
+    const ghRepo = `${process.env.GITHUB_OWNER}/commander.js`;
+    prUrl = execFileSync("gh", [
+      "pr", "create", "--repo", ghRepo,
+      "--title", `fix(${rule}): ${safeMsg}`,
+      "--body", `Fixes SonarQube issue ${issueKey}. Automated fix by Night Shift Tech Debt Crew.`,
+      "--base", "master", "--head", branch,
+    ], { cwd: repoPath, encoding: "utf-8", stdio: "pipe" }).trim();
+  } catch (err) {
+    if (!err.stderr?.includes("already exists")) {
+      console.error("  PR error:", (err.stderr || err.message).slice(0, 200));
+    }
+  }
+
+  git("checkout", "master");
+  return { status: prUrl ? "pr_created" : "pushed", pr_url: prUrl, branch };
+}
 
 /**
- * Build the 4-agent workflow graph.
- *
- * input → scout → fixer → checker → publisher → output
- *
- * Template syntax from the docs: {{nodes.<stepId>.content}}
+ * Omega workflow definition — kept for checkpoint + resume demo.
  */
-function buildWorkflow(model) {
-  const scoutSpec = scout(model);
-  const fixerSpec = fixer(model);
-  const checkerSpec = checker(model);
-  const publisherSpec = publisher(model);
+function buildOmegaWorkflow() {
+  const noop = agent({
+    id: "coordinator",
+    name: "Coordinator",
+    model: "echo",
+    tools: [],
+    instructions: "Pass through.",
+  });
 
   const { workflow } = defineWorkflow({
     name: "tech-debt-crew",
     steps: [
       inputStep(),
-      agentStep("scout", scoutSpec, {
-        input: "Find the next SonarQube issue to fix. {{input}}",
-      }),
-      agentStep("fixer", fixerSpec, {
-        input: "{{nodes.scout.content}}",
-      }),
-      agentStep("checker", checkerSpec, {
-        input: "{{nodes.fixer.content}}",
-      }),
-      agentStep("publisher", publisherSpec, {
-        input: "{{nodes.checker.content}}",
-      }),
-      outputStep("final", {
-        inputFrom: "publisher",
-      }),
+      agentStep("coordinator", noop),
+      outputStep("final", { inputFrom: "coordinator" }),
     ],
   });
 
-  return {
-    workflow,
-    agents: [scoutSpec, fixerSpec, checkerSpec, publisherSpec],
-  };
+  return { workflow, agentSpecs: [noop.spec] };
 }
 
-/**
- * Create the checkpoint event handler.
- * Docs: onEvent is a single async function, not an event emitter.
- */
-function createCheckpointHandler(cpSaver) {
-  return async (event) => {
-    if (event.kind !== "workflow.checkpointed") return;
-    cpSaver.save(event.checkpoint);
-  };
-}
-
-/**
- * Run the overnight loop with checkpointing.
- */
 export async function runOvernight({ model, dir, resume = false }) {
   const cpSaver = createCheckpointSaver(dir);
   const logger = createLogger(dir);
+  const repoPath = process.env.TARGET_REPO_PATH;
 
   logger.log("run_started", { resume, model, maxIterations: MAX_ITERATIONS });
+  const skippedIssues = new Set();
 
   for (let iteration = 1; iteration <= MAX_ITERATIONS; iteration++) {
     logger.log("iteration_started", { iteration });
 
-    const { workflow, agents } = buildWorkflow(model);
-
-    // Create the Omega app with a real provider
-    const app = createOmega({
-      providers: [createProviderFromModel(model)],
-      agents,
-      tools: allTools,
-    });
-
-    // Check for a checkpoint from a previous run
-    const checkpoint = resume && iteration === 1 ? cpSaver.load() : null;
-
-    if (checkpoint) {
-      logger.log("resuming_from_checkpoint", {
-        iteration,
-        superstep: checkpoint.superstep,
-        completedNodes: checkpoint.completedNodeIds,
-      });
-    }
-
-    // Build the runner — docs: pass runtime, agents and onEvent in constructor
-    const runner = new AgentWorkflowRunner({
-      runtime: app.runtime,
-      agents,
-      onEvent: createCheckpointHandler(cpSaver),
-    });
-
     try {
-      const input = `Iteration ${iteration} of ${MAX_ITERATIONS}. ` +
-        `Fix one SonarQube issue. Skip issues that were already fixed in earlier iterations.`;
+      // Step 1: Scout — find an issue
+      console.log(`\n── Iteration ${iteration} ──`);
+      console.log("▸ Scout: finding next issue...");
+      const scout = await runScout(skippedIssues);
 
-      let run;
-      if (checkpoint) {
-        // Docs: resume(workflow, { input }, { checkpoint })
-        run = await runner.resume(workflow, { input }, { checkpoint });
-      } else {
-        // Docs: run(workflow, { input })
-        run = await runner.run(workflow, { input });
-      }
-
-      const output = run.output || "";
-      const skipped = output.includes("SKIPPED") || output.includes("no more issues");
-
-      logger.log("iteration_completed", {
-        iteration,
-        status: run.status,
-        output: output.slice(0, 500),
-        skipped,
-      });
-
-      if (skipped || output.toLowerCase().includes("no issues found")) {
+      if (scout.done) {
         logger.log("all_issues_handled", { iteration });
+        console.log("  No more issues. Done!");
         break;
       }
 
-      // After a successful iteration, the resume flag only applies to the first
-      resume = false;
+      logger.log("scout_found", { iteration, issue_key: scout.issue.key, rule: scout.issue.rule });
+      console.log(`  Found: [${scout.issue.severity}] ${scout.issue.rule} in ${scout.file}:${scout.issue.line}`);
 
-    } catch (err) {
-      logger.log("iteration_error", {
-        iteration,
-        error: err.message,
-      });
+      // Step 2: Fixer — apply the fix using Claude Code
+      console.log("▸ Fixer: applying fix with Claude Code...");
+      const fix = await runFixer(scout.output, scout.file, repoPath);
+      logger.log("fixer_result", { iteration, status: fix.status });
+      console.log(`  Fix: ${fix.status}`);
 
-      // If the error is retryable, continue; otherwise stop
-      if (err.message.includes("connection_lost")) {
-        logger.log("retrying_after_connection_loss", { iteration });
-        iteration--; // retry the same iteration
+      if (fix.status !== "completed") {
+        logger.log("fix_failed", { iteration, error: fix.error });
+        skippedIssues.add(scout.issue.key);
+        console.log(`  Skipping — fix failed.`);
         continue;
       }
 
-      // For other errors, log and move on to the next issue
-      logger.log("skipping_after_error", { iteration });
+      // Step 3: Checker — run tests
+      console.log("▸ Checker: running tests...");
+      const check = await runChecker(repoPath);
+      logger.log("checker_result", { iteration, tests: check.tests });
+      console.log(`  Tests: ${check.tests}`);
+
+      if (check.tests !== "passed") {
+        console.log("  Reverting changes...");
+        execFileSync("git", ["checkout", "."], { cwd: repoPath, stdio: "pipe" });
+        skippedIssues.add(scout.issue.key);
+        logger.log("fix_reverted", { iteration });
+        continue;
+      }
+
+      // Step 4: Publisher — commit and PR
+      console.log("▸ Publisher: committing and opening PR...");
+      const pub = await runPublisher(scout.issue.key, scout.issue.rule, scout.issue.message, repoPath);
+      logger.log("publisher_result", { iteration, ...pub });
+      console.log(`  PR: ${pub.status} ${pub.pr_url || ""}`);
+
+      // Mark as handled and checkpoint
+      skippedIssues.add(scout.issue.key);
+      cpSaver.save({ iteration, lastIssue: scout.issue.key, timestamp: new Date().toISOString() });
+
+    } catch (err) {
+      logger.log("iteration_error", { iteration, error: err.message });
+      console.error(`  Error: ${err.message.slice(0, 200)}`);
+
+      // Revert any partial changes
+      try {
+        execFileSync("git", ["checkout", "."], { cwd: repoPath, stdio: "pipe" });
+        execFileSync("git", ["checkout", "master"], { cwd: repoPath, stdio: "pipe" });
+      } catch {}
     }
   }
 

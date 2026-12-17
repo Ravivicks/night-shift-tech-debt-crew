@@ -29,19 +29,14 @@ export function createCheckpointSaver(dir) {
       // Append to history for debugging / the run log
       appendFileSync(
         historyPath,
-        JSON.stringify({
-          at: new Date().toISOString(),
-          superstep: checkpoint.superstep,
-          completedNodes: checkpoint.completedNodeIds,
-          nextNodes: checkpoint.nextNodeIds,
-        }) + "\n",
+        JSON.stringify({ at: new Date().toISOString(), ...checkpoint }) + "\n",
         "utf-8"
       );
 
-      console.log(
-        `[checkpoint] saved after superstep ${checkpoint.superstep} — ` +
-          `completed: ${checkpoint.completedNodeIds.join(", ")}`
-      );
+      const label = checkpoint.completedNodeIds
+        ? `superstep ${checkpoint.superstep} — completed: ${checkpoint.completedNodeIds.join(", ")}`
+        : `iteration ${checkpoint.iteration || "?"}`;
+      console.log(`[checkpoint] saved: ${label}`);
     },
 
     /**
