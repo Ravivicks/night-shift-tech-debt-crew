@@ -14,6 +14,9 @@ function duration(ms) {
   return `${Math.floor(total / 60)}h ${String(total % 60).padStart(2, "0")}m`;
 }
 
+/** Written while the report is delivered. The watcher can do that after the crew has died, so it isn't working time. */
+const isDelivery = ({ who, event }) => who === "discord" || event.startsWith("report_");
+
 /** One entry per stretch the process was alive, from the events on both sides of each restart. */
 function findSessions(events) {
   const sessions = [];
@@ -32,9 +35,10 @@ export function summarize(events) {
   }
   const having = (status) => [...outcomes.values()].filter((outcome) => outcome.status === status);
   const count = (...names) => events.filter(({ event }) => names.includes(event)).length;
-  const sessions = findSessions(events);
+  const work = events.filter((entry) => !isDelivery(entry));
+  const sessions = findSessions(work);
   return {
-    elapsedMs: events.length > 0 ? Date.parse(events.at(-1).time) - Date.parse(events[0].time) : 0,
+    elapsedMs: work.length > 0 ? Date.parse(work.at(-1).time) - Date.parse(work[0].time) : 0,
     longestMs: Math.max(0, ...sessions.map(({ from, to }) => to - from)),
     restarts: Math.max(0, sessions.length - 1),
     downMs: sessions.slice(1).reduce((sum, { from }, index) => sum + from - sessions[index].to, 0),

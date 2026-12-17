@@ -111,6 +111,8 @@ During the night it never asks for input:
 
 Omega saves a checkpoint after every step, so finished steps don't run again. The step that was cut off starts over: a half-finished edit is discarded, and a PR that was already opened is reused. The six hours still count from the first start, and the report shows how long the crew was down.
 
+With Discord set up, a message that the shift stopped early arrives within seconds of step 2. The final report follows when the resumed run ends. A small separate process, the watcher, sends the first message, so it works even after `kill -9`. A computer that shuts down, crashes or goes offline can't send anything.
+
 `test/resume.test.mjs` does this with a real `kill -9` during a fix, just after a PR is opened, and while waiting for SonarQube.
 
 ## Logs
@@ -119,9 +121,9 @@ Each live run has a folder in `runs/`, kept in git:
 
 - `night-shift.log`: timestamped lines for each step, for people
 - `events.jsonl`: the same entries as JSON
-- `morning-report.md`: the report, written when the run finishes or stops on an error
+- `morning-report.md`: the report, written when the run finishes or stops on an error. With `DISCORD_WEBHOOK_URL` set, it is also written when the run is stopped or killed, and replaced when a resumed run ends
 
-With `DISCORD_WEBHOOK_URL` set, a short version then goes to Discord. The log says whether it was sent, and a failed delivery never changes the run's result.
+With `DISCORD_WEBHOOK_URL` set, a short version goes to Discord each time. The log says whether it was sent, and a failed delivery never changes the run's result.
 
 The crew's tokens and the webhook URL are removed before anything is written. Progress files for `resume` are in `runs/<run-id>/.state/`, which git ignores.
 
@@ -137,6 +139,7 @@ The crew's tokens and the webhook URL are removed before anything is written. Pr
 | `src/sonar.mjs`, `src/github.mjs`, `src/target-repo.mjs` | SonarQube, GitHub and git |
 | `src/run-store.mjs`, `src/run-log.mjs`, `src/report.mjs` | Progress, logs and reports |
 | `src/deliver-report.mjs`, `src/discord.mjs`, `src/morning-report.mjs` | Saving the morning report and sending it to Discord |
+| `src/start-watcher.mjs`, `src/watcher.mjs` | The watcher: delivers the report when the crew is stopped or killed |
 
 ## AI tools used
 

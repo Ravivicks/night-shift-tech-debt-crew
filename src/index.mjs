@@ -19,6 +19,7 @@ import { createLog } from "./run-log.mjs";
 import { createRun, findUnfinishedRun, lockRuns, newRunId, refuseToAbandon } from "./run-store.mjs";
 import { createWorkerRunner, waitForOldWorker } from "./run-worker.mjs";
 import { createClients, createSetup } from "./setup.mjs";
+import { startWatcher } from "./start-watcher.mjs";
 import { createTirion } from "./tirion.mjs";
 
 const DRY_RUN_ISSUES = 1;
@@ -75,6 +76,9 @@ async function startCrew({ options, setup, unfinished, runId, unlock }) {
   const log = createLog(run.folder, { secrets: [config.githubToken, config.sonarToken, config.discordWebhookUrl] });
   stopOnSignal(log, unlock);
   logStart(log, options, tirionInfo, `${config.owner}/${config.repo}`);
+  if (!options.dryRun && config.discordWebhookUrl) {
+    startWatcher({ folder: run.folder, webhookUrl: config.discordWebhookUrl, log });
+  }
 
   const runWorker = createWorkerRunner({ pidFile: run.workerPidFile });
   const tirion = createTirion({
